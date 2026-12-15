@@ -1,0 +1,6 @@
+{
+  "name": "Tax Saving Assistant",
+  "description": "AI-Powered Indian Income Tax Planning, Old vs New Regime Comparison, and Deduction Optimisation System for FY 2025-26 (AY 2026-27).",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
