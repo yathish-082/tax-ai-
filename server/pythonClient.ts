@@ -1,17 +1,26 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import path from 'node:path';
+import {
+  compareRegimesFallback,
+  optimizeTaxPlanFallback,
+  getRulesFallback,
+} from './taxEngineFallback.ts';
 
 const PYTHON_PORT = Number(process.env.PYTHON_TAX_PORT || 5001);
-const BASE_URL = (process.env.PYTHON_TAX_ENGINE_URL || `http://127.0.0.1:${PYTHON_PORT}`).replace(/\/$/, '');
+const EXTERNAL_URL = process.env.PYTHON_TAX_ENGINE_URL
+  ? process.env.PYTHON_TAX_ENGINE_URL.replace(/\/$/, '')
+  : '';
+const LOCAL_URL = `http://127.0.0.1:${PYTHON_PORT}`;
+const IS_SERVERLESS = Boolean(process.env.VERCEL || process.env.AWS_LAMBDA_FUNCTION_NAME);
 
 let pythonProcess: ChildProcess | null = null;
-let readyPromise: Promise<void> | null = null;
+let readyPromise: Promise<boolean> | null = null;
 
-async function pingHealth(): Promise<boolean> {
+async function pingHealth(baseUrl: string): Promise<boolean> {
   try {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 1200);
-    const res = await fetch(`${BASE_URL}/health`, { signal: controller.signal });
+    const res = await fetch(`${baseUrl}/health`, { signal: controller.signal });
     clearTimeout(timer);
     return res.ok;
   } catch {
@@ -19,40 +28,58 @@ async function pingHealth(): Promise<boolean> {
   }
 }
 
-export async function ensurePythonTaxEngine(): Promise<void> {
-  if (await pingHealth()) return;
+export async function ensurePythonTaxEngine(): Promise<boolean> {
+  // If an external Python Flask service URL is configured (e.g. Render/Railway), check it
+  if (EXTERNAL_URL) {
+    return pingHealth(EXTERNAL_URL);
+  }
+
+  // On Vercel/serverless without an external Python URL, use deterministic TS mirror directly
+  if (IS_SERVERLESS) {
+    return false;
+  }
+
+  if (await pingHealth(LOCAL_URL)) return true;
   if (readyPromise) return readyPromise;
 
-  readyPromise = new Promise<void>((resolve, reject) => {
-    const scriptPath = path.resolve(process.cwd(), 'python_tax_engine', 'app.py');
-    pythonProcess = spawn('python3', [scriptPath], {
-      env: { ...process.env, PYTHON_TAX_PORT: String(PYTHON_PORT) },
-      stdio: ['ignore', 'pipe', 'pipe'],
-    });
+  readyPromise = new Promise<boolean>((resolve) => {
+    try {
+      const scriptPath = path.resolve(process.cwd(), 'python_tax_engine', 'app.py');
+      pythonProcess = spawn('python3', [scriptPath], {
+        env: { ...process.env, PYTHON_TAX_PORT: String(PYTHON_PORT) },
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
 
-    pythonProcess.stdout?.on('data', (chunk) => {
-      console.log(`[PythonTaxEngine] ${chunk.toString().trim()}`);
-    });
-    pythonProcess.stderr?.on('data', (chunk) => {
-      console.error(`[PythonTaxEngine] ${chunk.toString().trim()}`);
-    });
-    pythonProcess.on('exit', (code) => {
-      console.warn(`[PythonTaxEngine] exited with code ${code}`);
-      pythonProcess = null;
-      readyPromise = null;
-    });
+      pythonProcess.stdout?.on('data', (chunk) => {
+        console.log(`[PythonTaxEngine] ${chunk.toString().trim()}`);
+      });
+      pythonProcess.stderr?.on('data', (chunk) => {
+        console.error(`[PythonTaxEngine] ${chunk.toString().trim()}`);
+      });
+      pythonProcess.on('error', () => {
+        pythonProcess = null;
+        readyPromise = null;
+        resolve(false);
+      });
+      pythonProcess.on('exit', () => {
+        pythonProcess = null;
+        readyPromise = null;
+      });
 
-    let attempts = 0;
-    const interval = setInterval(async () => {
-      attempts += 1;
-      if (await pingHealth()) {
-        clearInterval(interval);
-        resolve();
-      } else if (attempts > 30) {
-        clearInterval(interval);
-        reject(new Error('Python Tax Engine failed to start in time'));
-      }
-    }, 200);
+      let attempts = 0;
+      const interval = setInterval(async () => {
+        attempts += 1;
+        if (await pingHealth(LOCAL_URL)) {
+          clearInterval(interval);
+          resolve(true);
+        } else if (attempts > 25) {
+          clearInterval(interval);
+          resolve(false);
+        }
+      }, 200);
+    } catch {
+      resolve(false);
+    }
   });
 
   return readyPromise;
@@ -64,16 +91,21 @@ export async function callPythonTaxCalculate(payload: {
   profile: Record<string, unknown>;
   financial_year: string;
 }) {
-  await ensurePythonTaxEngine();
-  const res = await fetch(`${BASE_URL}/api/tax/calculate`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(payload),
-  });
-  if (!res.ok) {
-    throw new Error(`Python Tax Engine error (${res.status})`);
+  const baseUrl = EXTERNAL_URL || LOCAL_URL;
+  const pythonUp = await ensurePythonTaxEngine();
+  if (pythonUp) {
+    try {
+      const res = await fetch(`${baseUrl}/api/tax/calculate`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      if (res.ok) return res.json();
+    } catch {
+      // fall through to deterministic TypeScript mirror
+    }
   }
-  return res.json();
+  return compareRegimesFallback(payload);
 }
 
 export async function callPythonTaxOptimize(payload: {
@@ -82,25 +114,35 @@ export async function callPythonTaxOptimize(payload: {
   profile: Record<string, unknown>;
   financial_year: string;
 }) {
-  await ensurePythonTaxEngine();
-  const res = await fetch(`${BASE_URL}/api/tax/optimize`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(payload),
-  });
-  if (!res.ok) {
-    throw new Error(`Python Tax Engine error (${res.status})`);
+  const baseUrl = EXTERNAL_URL || LOCAL_URL;
+  const pythonUp = await ensurePythonTaxEngine();
+  if (pythonUp) {
+    try {
+      const res = await fetch(`${baseUrl}/api/tax/optimize`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      if (res.ok) return res.json();
+    } catch {
+      // fall through
+    }
   }
-  return res.json();
+  return optimizeTaxPlanFallback(payload);
 }
 
 export async function callPythonTaxRules(fy = '2025-26') {
-  await ensurePythonTaxEngine();
-  const res = await fetch(`${BASE_URL}/api/tax/rules?fy=${encodeURIComponent(fy)}`);
-  if (!res.ok) {
-    throw new Error(`Python Tax Engine rules error (${res.status})`);
+  const baseUrl = EXTERNAL_URL || LOCAL_URL;
+  const pythonUp = await ensurePythonTaxEngine();
+  if (pythonUp) {
+    try {
+      const res = await fetch(`${baseUrl}/api/tax/rules?fy=${encodeURIComponent(fy)}`);
+      if (res.ok) return res.json();
+    } catch {
+      // fall through
+    }
   }
-  return res.json();
+  return getRulesFallback(fy);
 }
 
 export function stopPythonTaxEngine(): void {

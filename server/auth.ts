@@ -1,8 +1,22 @@
 import crypto from 'node:crypto';
 import type { Request, Response, NextFunction } from 'express';
 
-// Signing key: read from process.env or generate an ephemeral runtime secret in memory
-const SESSION_SECRET = process.env.SESSION_SECRET || crypto.randomBytes(32).toString('hex');
+function resolveSessionSecret(): string {
+  if (process.env.SESSION_SECRET) {
+    return process.env.SESSION_SECRET;
+  }
+  // On Vercel serverless, derive a consistent per-deployment server-side key
+  // so multiple Lambda instances verify tokens issued within the same deployment.
+  if (process.env.VERCEL && process.env.VERCEL_DEPLOYMENT_ID) {
+    return crypto
+      .createHmac('sha256', `${process.env.VERCEL_DEPLOYMENT_ID}:${process.env.VERCEL_URL || 'vercel'}`)
+      .update('tax-saving-assistant-session-key')
+      .digest('hex');
+  }
+  return crypto.randomBytes(32).toString('hex');
+}
+
+const SESSION_SECRET = resolveSessionSecret();
 const TOKEN_TTL_MS = 1000 * 60 * 60 * 24; // 24 hours
 
 export interface AuthPayload {
@@ -65,7 +79,6 @@ export function requireAuth(req: AuthenticatedRequest, res: Response, next: Next
   next();
 }
 
-// Simple sliding-window rate limiter per IP + bucket
 const buckets = new Map<string, number[]>();
 
 export function rateLimit(maxRequests: number, windowMs: number, bucketName: string) {

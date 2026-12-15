@@ -43,6 +43,26 @@ A full-stack Indian Income Tax planning, Old vs New Regime comparison, deduction
    NODE_ENV=production npm start
    ```
 
+## Deploying to Vercel (via GitHub)
+
+This repository includes `vercel.json` and `api/index.ts` so all `/api/*` endpoints run as Vercel Serverless Functions alongside the static `dist/` frontend:
+- **`vercel.json`** routes `/api/(.*)` to `/api/index` and SPA routes to `/index.html`.
+- **`api/index.ts`** serves the Express backend without calling `app.listen()`.
+- **`server/db.ts`** writes SQLite/storage into `/tmp/tax_assistant_data` on Vercel (since Vercel's project root is read-only). Note: `/tmp` on serverless containers is ephemeral across cold starts; for durable multi-region cloud persistence, connect an external database or run on a persistent Node server.
+- **`server/pythonClient.ts`** automatically uses `PYTHON_TAX_ENGINE_URL` if you host `python_tax_engine/app.py` separately, or falls back seamlessly to `server/taxEngineFallback.ts` inside Vercel Node.js functions.
+
+### Push to GitHub & Configure Vercel
+1. Add your GitHub repository remote and push:
+   ```bash
+   git remote add origin https://github.com/<your-username>/<your-repo>.git
+   git push -u origin main
+   ```
+2. In **Vercel → Project Settings → Environment Variables**, add:
+   - `GEMINI_API_KEY` (your Gemini API key, optional — falls back to rule-based advisor if omitted)
+   - `SESSION_SECRET` (any long random string for signing session tokens across serverless instances)
+3. Redeploy on Vercel. All `/api/*` routes (login, register, tax calculation, optimisation, reports, advisor) will work immediately.
+
 ## Demo Account
 
 Use **Explore Instant Demo Account** in the Sign-In modal (`arjun.mehta@taxsaathi.in` / `Demo@2026`) or register a new account with sample data preloaded.
+
